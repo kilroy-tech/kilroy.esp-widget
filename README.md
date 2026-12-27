@@ -1,10 +1,13 @@
-# ESP Swarm
+# kilroy.esp-widget
 
-ESP32-2432S028 Cheap Yellow Display client for Kilroy. It connects to
-Wi-Fi, joins the `esp-test-001` swarm, and processes addressed `/ww.esp` commands
-as a hardware webwidget. The node name, swarm name, and four
-message buttons are configurable; the topic is the SHA-256 hash of the
-swarm name's UTF-8 bytes.
+`kilroy.esp-widget` is an ESP32-2432S028 Cheap Yellow Display client for Kilroy.
+It connects to Wi-Fi, joins the configured swarm, and processes addressed
+`/ww.esp.<command>` messages as a hardware webwidget. The app name is not a
+swarm name or a device ID: the swarm name selects the swarm to join, and the
+saved node name identifies this device within that swarm. Both names and the
+four message buttons are configurable. The sender skill is named `esp-widget`.
+
+## Hardware and display
 
 The display configuration uses the ST7789 controller, verified on the board
 with both micro-USB and USB-C ports. It uses SPI pins 14 (clock), 13 (MOSI),
@@ -29,13 +32,37 @@ an open peer and an NTP-synchronized clock for the envelope's Unix timestamp.
 Failure to send is shown on screen and logged to serial. A queued write is not
 a delivery receipt.
 
+## Slash command processing
+
+The complete sender contract is in [the esp-widget skill](skills/esp-widget/SKILL.md).
+All devices share the same command names and receive their target ID as a
+positional argument; IDs are not embedded in command names.
+
+| Command | Arguments | Behavior |
+|---|---|---|
+| `/ww.esp.display` | `<id> <screen-json> [local]` | Validate and apply additive drawing and temporary button updates. |
+| `/ww.esp.text` | `<id> [--local] <plain text>` | Replace the canvas with word-wrapped text, keeping buttons unchanged. |
+| `/ww.esp.status` | `<id> [local]` | Report installed capabilities, limits, button labels and current state. |
+| `/ww.esp.sensor` | `<id> <name> [local]` | Read an installed named sensor; otherwise return ERR. |
+| `/ww.esp.help` | `[id] [local]` | Return help; without an ID, all participating ESP devices may reply. |
+| `/ww.esp.ack` | `<id> <event-id> [local]` | Receive a caller-defined acknowledgement; never reply to an ack. |
+
+When sending through the AI webwidget bridge, output only the command, prefixed
+with `/wa`, without commentary, Markdown fences or manual escaping. The bridge
+normally strips `/wa`; the device accepts either wrapped or unwrapped commands
+for direct same-swarm compatibility. Transport messages use `text/plain`.
+Raw JSON, ordinary chat, other namespaces, commands for other IDs and result
+messages are ignored without changing the canvas or emitting a reply. Missing
+IDs are ignored except for help. Invalid addressed arguments and unsupported
+commands or capabilities return ERR, except that ack never emits a result.
+
 The display accepts incremental graphics and temporary button definitions
 as `/ww.esp.display <id> <json>` in the text of ordinary Kilroy messages; no special
 transport fields or MIME type are needed. Each screen message draws on the existing 320 × 152
 canvas; use an explicit `fillRect` to clear it. Remote button definitions last
 until changed or restarted and do not alter saved settings. Unaddressed raw JSON and
 ordinary chat no longer update the display. "Working..." replaces the current display. The complete sender syntax is in
-[SKILL.md](skills/esp-widget/SKILL.md); the reusable parser is in
+[SKILL.md](skills/esp-widget/SKILL.md); the reusable graphics parser is in
 [KilroyScreen](lib/KilroyScreen/). Any peer able to send to the device can
 draw and change its temporary buttons; there is no sender allowlist.
 
@@ -47,13 +74,14 @@ is not a routing option. Empty text returns an error. Text beyond the canvas is
 clipped without scrolling. A successful text response replaces "Working...".
 
 The saved node name is the command-routing device ID, compared case-insensitively.
-Use a different ID on each device, with 1-31 letters, digits, underscores or hyphens.
+Use a different ID on each device, with 1-31 ASCII letters, digits, underscores or hyphens.
+There is no wildcard device mode.
 Existing saved settings and button tasks are retained. If an old node name is not
 a valid ID, use the settings page to change it; the device does not join until it
 has a valid ID.
 
 The shared [KilroyESP](lib/KilroyESP/) library handles addressed command parsing,
-webwidget-style `/wa /ww.esp.results {id,status,msg}` responses and action formatting.
+capability dispatch, result encoding and button-token substitution.
 `status` reports capabilities and limits, `help` describes commands, and `sensor`
 queries return explicit errors because no named sensors are installed on this CYD.
 Future headless devices can implement sensor capabilities without a display.
@@ -65,10 +93,20 @@ is split. This does not change JSON drawing text, which remains unwrapped.
 To disable a saved button, clear both its title and message, then save. This is
 the saved-settings equivalent of remote `enabled:false`; the slot remains blank
 and inactive rather than being removed from the layout.
-AI bridge output uses `/wa /ww.esp.display <id> ...`; the device accepts wrapped
-or unwrapped commands. A final `local` argument omits `/wa` from the result.
-Display success results are queued only after rendering completes. Wait for the
-device result before sending the next fragment; no duplicate-request cache exists.
+After an addressed command completes, results use exactly `id`, `status`
+(`OK` or `ERR`) and `msg`, matching other Kilroy webwidgets:
+
+```text
+/wa /ww.esp.results {"id":"kitchen","status":"OK","msg":"Display updated"}
+```
+
+For status and sensor data, `msg` is a JSON-stringified object. A final `local`
+argument omits `/wa` from the result; text instead uses leading `--local`.
+Display success results are queued only after rendering and button updates
+complete. Keep only one command outstanding per device and wait for its matching
+result before claiming success or sending the next fragment. There is no
+request-ID cache or duplicate suppression; a retry may apply a drawing again.
+Use an AI-side timeout for lost replies.
 `ack` receives an acknowledgement for a caller-defined event and never replies,
 avoiding loops. The firmware does not generate or track button event IDs.
 
@@ -135,6 +173,33 @@ On this machine, the Homebrew `pio` currently uses unsupported Python 3.15.
 If it reports a Python version error, use `~/.platformio/penv/bin/pio` in place
 of `pio`; that installation uses a supported Python version.
 
+## KilroySwarm library and reuse in other ESP32 projects
+
+[KilroySwarm](lib/KilroySwarm/) is a reusable ESP32 Arduino transport library
+for topic discovery, announcement and encrypted peer streams. It does not
+depend on the CYD display, `/ww.esp` commands or the Kilroy message envelope.
+The topic is the SHA-256 hash of the configured swarm name's UTF-8 bytes.
+
+To use it in another ESP32 project, copy `lib/KilroySwarm` into that project's
+PlatformIO `lib` directory, including its bundled sources and license notices.
+Connect Wi-Fi, create one application-lifetime instance, and call `begin()`
+with the swarm name, a persistent random 32-byte identity seed, the local IPv4
+address and callbacks. Call `poll()` frequently and `broadcast()` from the
+same task. Callbacks run on that task; received bytes are a stream, not complete
+messages, and callback data is valid only during the callback. The consuming
+application must provide its own framing and message processing. A successful
+broadcast queues bytes for open peers; it does not confirm delivery.
+
+The library currently supports eight concurrent peers, including pending
+connections, and has no stop/restart API. It uses the SDK's libsodium and
+requires a 1 kHz FreeRTOS tick and at least a 20 KiB task stack; this app uses
+32 KiB. It has been exercised with PlatformIO espressif32 6.12.0 on an original
+ESP32 with 4 MB flash and no external PSRAM. Other ESP32 configurations and
+eight simultaneous live streams still need validation. See the
+[library README](lib/KilroySwarm/README.md) for the API lifecycle and upstream
+provenance. Projects that also need the ESP webwidget protocol can reuse
+[KilroyESP](lib/KilroyESP/) and supply their own display or sensor capabilities.
+
 ## Limits
 
 The current application supports up to 8 concurrent peers, including pending
@@ -142,7 +207,7 @@ connections. This capacity has not yet been validated with 8 live streams.
 It accepts complete Kilroy JSON envelopes up to 3047 bytes and processes the first
 text argument. This limit includes slash commands, IDs and escaped payloads.
 Screen messages have additional
-limits documented in the screen skill. Errors and truncation are reported on serial.
+limits documented in the esp-widget skill. Errors and truncation are reported on serial.
 Sender names are message claims, not verified identities. A swarm name is
 not an access-control mechanism.
 
