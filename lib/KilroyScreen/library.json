@@ -1,0 +1,10 @@
+{
+  "name": "KilroyScreen",
+  "version": "0.1.0",
+  "description": "Validated Kilroy screen command parser",
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "dependencies": {
+    "bblanchon/ArduinoJson": "6.21.5"
+  }
+}

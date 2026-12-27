@@ -1,0 +1,10 @@
+{
+  "name": "KilroyESP",
+  "version": "0.1.0",
+  "description": "Addressed ESP webwidget command and result protocol",
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "dependencies": {
+    "bblanchon/ArduinoJson": "6.21.5"
+  }
+}

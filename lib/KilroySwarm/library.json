@@ -1,0 +1,33 @@
+{
+  "name": "KilroySwarm",
+  "version": "0.1.0",
+  "description": "ESP32 topic discovery and encrypted peer streams",
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "build": {
+    "flags": [
+      "-Isrc/hdht/include",
+      "-Isrc/hdht/src",
+      "-Isrc/uv_esp/include",
+      "-Isrc/libudx/libudx/include",
+      "-Isrc/libudx/port"
+    ],
+    "srcFilter": [
+      "+<*.cpp>",
+      "+<hdht/src/*.c>",
+      "+<uv_esp/src/*.c>",
+      "+<libudx/libudx/src/cirbuf.c>",
+      "+<libudx/libudx/src/endian.c>",
+      "+<libudx/libudx/src/queue.c>",
+      "+<libudx/libudx/src/udx.c>",
+      "+<libudx/libudx/src/udx_bbr.c>",
+      "+<libudx/libudx/src/udx_rate.c>",
+      "+<libudx/libudx/src/udx_sack_tree.c>",
+      "+<libudx/libudx/src/udx_stream_table.c>",
+      "+<libudx/libudx/src/win_filter.c>",
+      "+<libudx/libudx/src/win_filter_f64.c>",
+      "+<libudx/port/io_esp.c>",
+      "+<libudx/port/udx_alloc.c>"
+    ]
+  }
+}
