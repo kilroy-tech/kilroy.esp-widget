@@ -28,6 +28,8 @@ public:
     bool begin(const char *name, const uint8_t seed[32], const uint8_t localIp[4],
                DataCallback onData, PeerCallback onPeer, LogCallback onLog, void *context);
     void poll();
+    // Call on the swarm task after Wi-Fi reconnects or its local IPv4 address changes.
+    void networkRestored(const uint8_t localIp[4]);
     // Queues a copy of the bytes on each open peer stream; not a delivery receipt.
     BroadcastResult broadcast(const uint8_t *data, size_t length);
 

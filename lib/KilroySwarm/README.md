@@ -15,6 +15,14 @@ bytes for each open peer. Its result reports whether the arguments were valid,
 how many peers were targeted, and how many writes were queued; it does not
 confirm delivery. There is currently no stop/restart API.
 
+After Wi-Fi reconnects or its IPv4 address changes, call `networkRestored()`
+with the current address on that same task. It replaces the advertised local
+address, closes stale streams, and schedules fresh bootstrap, topic lookup and
+announcement. Topic lookups repeat every 10 seconds without peers (30 seconds
+with peers), and bootstrap is refreshed every 30 seconds while no peer is open.
+Having no open peers does not by itself
+mean the device has failed to participate in the swarm.
+
 The wrapper supports up to 8 concurrent peers, including pending connections.
 Topic lookup retains up to 32 discovered keys, including the local key; it
 logs a warning if the results may have been truncated. Capacity is not a

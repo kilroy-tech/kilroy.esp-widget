@@ -25,11 +25,13 @@ struct hdht_s {
     uint8_t public_key[32];
     uint8_t secret_key[64];
     int table_len;
+    uint8_t local_addresses_len;
 };
 
 struct hdht_server_s {
     void *data;
     int announced_len;
+    bool refresh;
 };
 
 struct hdht_stream_s {

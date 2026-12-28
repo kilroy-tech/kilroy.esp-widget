@@ -77,7 +77,10 @@ bool parseCommand(JsonVariantConst value, Command &command, const char *&error) 
     }
 
     bool valid = false;
-    if (strcmp(op, "pixel") == 0) {
+    if (strcmp(op, "clearScreen") == 0) {
+        command.op = Operation::ClearScreen;
+        valid = true;
+    } else if (strcmp(op, "pixel") == 0) {
         command.op = Operation::Pixel;
         valid = coordinate(object, "x", "y", command.x1, command.y1) &&
                 color(object["color"], command.color);

@@ -17,6 +17,7 @@ struct KilroySwarm::Impl {
         hdht_stream_t *stream;
         uint8_t key[32];
         bool open;
+        bool closing;
     };
 
     uv_loop_t loop{};
@@ -34,7 +35,12 @@ struct KilroySwarm::Impl {
     bool listening{};
     bool lookupPending{};
     bool announcePending{};
+    bool refreshBootstrap{};
+    bool refreshBootstrapAfterPending{};
+    bool refreshLookup{};
+    bool refreshAnnounce{};
     uint32_t nextBootstrap{};
+    uint32_t nextBootstrapRefresh{};
     uint32_t nextLookup{};
     uint32_t nextAnnounce{};
 
@@ -61,9 +67,15 @@ struct KilroySwarm::Impl {
         return nullptr;
     }
 
+    bool hasOpenPeer() const {
+        for (const auto &peer : peers)
+            if (peer.open) return true;
+        return false;
+    }
+
     static void onData(hdht_stream_t *stream, const uint8_t *data, size_t length) {
         auto *peer = static_cast<Peer *>(stream->data);
-        if (peer && peer->owner->dataCallback)
+        if (peer && !peer->closing && peer->owner->dataCallback)
             peer->owner->dataCallback(peer->owner->context, peer->key, data, length);
     }
 
@@ -74,12 +86,14 @@ struct KilroySwarm::Impl {
         if (peer->open && peer->owner->peerCallback)
             peer->owner->peerCallback(peer->owner->context, peer->key, false);
         peer->open = false;
+        peer->closing = false;
         peer->stream = nullptr;
         peer->owner->nextLookup = millis() + 5000;
     }
 
     static void onOpen(hdht_stream_t *stream) {
         auto *peer = static_cast<Peer *>(stream->data);
+        if (peer->closing) return;
         peer->open = true;
         peer->owner->log("Peer connected");
         if (peer->owner->peerCallback)
@@ -102,6 +116,7 @@ struct KilroySwarm::Impl {
         peer->owner = self;
         peer->stream = stream;
         peer->open = false;
+        peer->closing = false;
         memcpy(peer->key, stream->remote_public_key, sizeof(peer->key));
         stream->data = peer;
         stream->on_data = onData;
@@ -114,7 +129,10 @@ struct KilroySwarm::Impl {
                          size_t count, void *context) {
         auto *self = static_cast<Impl *>(context);
         self->lookupPending = false;
-        self->nextLookup = millis() + 30000;
+        bool stale = self->refreshLookup;
+        self->nextLookup = millis() + (stale ? 0 : self->hasOpenPeer() ? 30000 : 10000);
+        self->refreshLookup = false;
+        if (stale) return;
         if (status != 0) {
             self->log("Topic lookup failed (%d)", status);
             return;
@@ -132,6 +150,7 @@ struct KilroySwarm::Impl {
             }
             peer->owner = self;
             peer->stream = &peer->outgoing;
+            peer->closing = false;
             memcpy(peer->key, keys[i], 32);
             int rc = hdht_connect(&self->dht, peer->stream, peer->key,
                                   onOpen, onData, onClose, peer);
@@ -145,7 +164,9 @@ struct KilroySwarm::Impl {
     static void onAnnounced(hdht_t *, int status, unsigned stored, void *context) {
         auto *self = static_cast<Impl *>(context);
         self->announcePending = false;
-        self->nextAnnounce = millis() + (status == 0 ? 600000 : 30000);
+        self->nextAnnounce = millis() +
+            (self->refreshAnnounce ? 0 : status == 0 ? 600000 : 30000);
+        self->refreshAnnounce = false;
         if (status == 0) self->log("Topic announced to %d node(s)", static_cast<int>(stored));
         else self->log("Topic announcement failed (%d)", status);
     }
@@ -166,11 +187,11 @@ struct KilroySwarm::Impl {
             return;
         }
         self->ready = true;
+        self->refreshBootstrap = self->refreshBootstrapAfterPending;
+        self->refreshBootstrapAfterPending = false;
+        self->nextBootstrap = millis();
+        self->nextBootstrapRefresh = millis() + 30000;
         self->log("DHT ready with %d nodes", dht->table_len);
-        int rc = hdht_listen(dht, &self->server, dht->public_key, dht->secret_key,
-                             onConnection, onListening, self);
-        if (rc != 0) self->log("Peer listener failed (%d)", rc);
-        else self->serverStarted = true;
         self->nextLookup = millis();
     }
 
@@ -190,12 +211,37 @@ struct KilroySwarm::Impl {
                 nextBootstrap = now + 10000;
             }
         }
+        bool connected = hasOpenPeer();
+        if (connected) nextBootstrapRefresh = now + 30000;
+        if (ready && !bootstrapPending &&
+            ((refreshBootstrap && due(now, nextBootstrap)) ||
+             (!refreshBootstrap && !connected && due(now, nextBootstrapRefresh)))) {
+            refreshBootstrap = true;
+            int rc = hdht_bootstrap(&dht, onBootstrap);
+            if (rc == 0) {
+                bootstrapPending = true;
+                log("Refreshing DHT bootstrap");
+            } else {
+                log("DHT bootstrap could not start (%d)", rc);
+                nextBootstrap = now + 10000;
+            }
+        }
+        if (ready && !serverStarted && due(now, nextBootstrap)) {
+            int rc = hdht_listen(&dht, &server, dht.public_key, dht.secret_key,
+                                 onConnection, onListening, this);
+            if (rc != 0) {
+                log("Peer listener failed (%d)", rc);
+                nextBootstrap = now + 10000;
+            } else {
+                serverStarted = true;
+            }
+        }
         if (ready && !lookupPending && due(now, nextLookup)) {
             int rc = hdht_lookup(&dht, topic, onLookup, this);
             if (rc == 0) lookupPending = true;
             else {
                 log("Topic lookup could not start (%d)", rc);
-                nextLookup = now + 30000;
+                nextLookup = now + (connected ? 30000 : 10000);
             }
         }
         if (listening && !announcePending && due(now, nextAnnounce)) {
@@ -207,6 +253,28 @@ struct KilroySwarm::Impl {
                 nextAnnounce = now + 30000;
             }
         }
+    }
+
+    void networkRestored(const uint8_t localIp[4]) {
+        dht.local_addresses_len = 0;
+        hdht_add_local_address(&dht, localIp);
+        log("Network restored; refreshing swarm discovery");
+        for (auto &peer : peers) {
+            if (!peer.stream) continue;
+            if (peer.closing) continue;
+            peer.closing = true;
+            if (peer.open) {
+                peer.open = false;
+                if (peerCallback) peerCallback(context, peer.key, false);
+            }
+            hdht_stream_destroy(peer.stream, 0);
+        }
+        if (serverStarted) server.refresh = true;
+        refreshBootstrap = true;
+        refreshBootstrapAfterPending = bootstrapPending;
+        refreshLookup = lookupPending;
+        refreshAnnounce = announcePending;
+        nextBootstrap = nextLookup = nextAnnounce = millis();
     }
 };
 
@@ -243,6 +311,10 @@ bool KilroySwarm::begin(const char *name, const uint8_t seed[32],
 
 void KilroySwarm::poll() {
     if (impl_) impl_->poll();
+}
+
+void KilroySwarm::networkRestored(const uint8_t localIp[4]) {
+    if (impl_ && localIp) impl_->networkRestored(localIp);
 }
 
 KilroySwarm::BroadcastResult KilroySwarm::broadcast(const uint8_t *data, size_t length) {

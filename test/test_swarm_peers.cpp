@@ -12,12 +12,18 @@ hdht_connection_cb connectionCallback;
 void (*listeningCallback)(hdht_server_t *, int);
 hdht_lookup_cb lookupCallback;
 void *lookupContext;
+hdht_announce_cb announceCallback;
+void *announceContext;
 hdht_stream_t *streams[KilroySwarm::maxPeers + 1];
 size_t connects;
 size_t writes;
 size_t opens;
 size_t closes;
 size_t rejected;
+size_t lookups;
+size_t announcements;
+size_t bootstraps;
+uint8_t lastIp[4];
 hdht_stream_t *failedWrite;
 }
 
@@ -36,8 +42,13 @@ int hdht_init(hdht_t *state, uv_loop_t *, const hdht_opts_t *) {
     dht->public_key[0] = 255;
     return 0;
 }
-void hdht_add_local_address(hdht_t *, const uint8_t *) {}
+void hdht_add_local_address(hdht_t *state, const uint8_t *ip) {
+    assert(state->local_addresses_len == 0);
+    state->local_addresses_len = 1;
+    memcpy(lastIp, ip, sizeof(lastIp));
+}
 int hdht_bootstrap(hdht_t *, hdht_ready_cb callback) {
+    ++bootstraps;
     bootstrapCallback = callback;
     return 0;
 }
@@ -51,12 +62,18 @@ int hdht_listen(hdht_t *, hdht_server_t *listener, const uint8_t *, const uint8_
     return 0;
 }
 int hdht_lookup(hdht_t *, const uint8_t *, hdht_lookup_cb callback, void *context) {
+    ++lookups;
     lookupCallback = callback;
     lookupContext = context;
     return 0;
 }
 int hdht_announce(hdht_t *, const uint8_t *, const uint8_t *, const uint8_t *,
-                  hdht_announce_cb, void *) { return 0; }
+                  hdht_announce_cb callback, void *context) {
+    ++announcements;
+    announceCallback = callback;
+    announceContext = context;
+    return 0;
+}
 int hdht_connect(hdht_t *, hdht_stream_t *stream, const uint8_t *key,
                  hdht_stream_open_cb onOpen, hdht_stream_data_cb onData,
                  hdht_stream_close_cb onClose, void *context) {
@@ -88,6 +105,7 @@ int main() {
     swarm->poll();
     assert(bootstrapCallback);
     bootstrapCallback(dht, 0);
+    swarm->poll();
     listeningCallback(server, 0);
     swarm->poll();
     assert(lookupCallback);
@@ -129,4 +147,54 @@ int main() {
     streams[KilroySwarm::maxPeers]->on_open(streams[KilroySwarm::maxPeers]);
     result = swarm->broadcast(payload, sizeof(payload));
     assert(result.peers == KilroySwarm::maxPeers && result.queued == KilroySwarm::maxPeers);
+
+    now += 30000;
+    swarm->poll();
+    assert(lookups == 3 && announcements == 1);
+    const uint8_t newIp[4]{192, 168, 1, 42};
+    swarm->networkRestored(newIp);
+    assert(memcmp(lastIp, newIp, sizeof(lastIp)) == 0);
+    assert(server->refresh);
+    assert(closes == KilroySwarm::maxPeers + 1);
+    result = swarm->broadcast(payload, sizeof(payload));
+    assert(result.peers == 0);
+    streams[1]->on_open(streams[1]);
+    assert(opens == KilroySwarm::maxPeers + 1);
+    lookupCallback(dht, 0, &keys[1], 1, lookupContext);
+    announceCallback(dht, 0, 1, announceContext);
+    swarm->poll();
+    assert(lookups == 4 && announcements == 2 && bootstraps == 2);
+    bootstrapCallback(dht, -1);
+    now += 9999;
+    swarm->poll();
+    assert(bootstraps == 2);
+    ++now;
+    swarm->poll();
+    assert(bootstraps == 3);
+    bootstrapCallback(dht, 0);
+    assert(connects == KilroySwarm::maxPeers + 1);
+    for (size_t i = 1; i < KilroySwarm::maxPeers; ++i)
+        streams[i]->on_close(streams[i], 0);
+    streams[KilroySwarm::maxPeers]->on_close(streams[KilroySwarm::maxPeers], 0);
+    assert(closes == KilroySwarm::maxPeers + 1);
+    now += 29999;
+    swarm->poll();
+    assert(bootstraps == 3);
+    ++now;
+    swarm->poll();
+    assert(bootstraps == 4);
+    swarm->networkRestored(newIp);
+    bootstrapCallback(dht, 0);
+    swarm->poll();
+    assert(bootstraps == 5);
+    lookupCallback(dht, 0, nullptr, 0, lookupContext);
+    swarm->poll();
+    lookupCallback(dht, 0, nullptr, 0, lookupContext);
+    size_t beforeRetry = lookups;
+    now += 9999;
+    swarm->poll();
+    assert(lookups == beforeRetry);
+    ++now;
+    swarm->poll();
+    assert(lookups == beforeRetry + 1);
 }

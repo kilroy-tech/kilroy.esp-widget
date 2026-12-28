@@ -11,16 +11,21 @@
 #include <XPT2046_Touchscreen.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
+#include <atomic>
 #include <new>
 #include <sodium.h>
 #include <time.h>
 
 #include "JsonFrames.h"
+#include "ActivityIndicator.h"
 #include "AppSettings.h"
 #include "ButtonLayout.h"
 #include "MessageEncoder.h"
 #include "SettingsWeb.h"
 #include "TouchPress.h"
+#include "WifiSignal.h"
+#include "WifiRecovery.h"
+#include "WifiStartup.h"
 #include "WordWrap.h"
 
 namespace {
@@ -34,17 +39,20 @@ static_assert(sizeof(ButtonSettings::text) == KilroyScreen::maxSendBytes + 1,
               "screen button payload limit must match settings");
 
 struct Message {
-    enum class Kind { Command, Error, Notice } kind{};
+    enum class Kind { Command, Error, Notice, SendError } kind{};
     char text[JsonFrames::bufferSize]{};
     KilroyESP::Operation operation{};
     size_t argumentOffset{};
     bool local{};
+    bool action{};
+    uint32_t actionId{};
     const char *error{};
 };
 
 struct SendRequest {
     char text[KilroyESP::outputCapacity];
     bool result;
+    uint32_t actionId;
 };
 
 struct PeerInput {
@@ -57,6 +65,8 @@ TFT_eSPI display;
 SPIClass touchSpi(HSPI);
 XPT2046_Touchscreen touch(touchCs);
 TouchPress touchPress;
+ActivityIndicator activity;
+uint32_t nextActionId = 0;
 AppSettings settings = defaultSettings();
 ButtonSettings activeButtons[buttonCount]{};
 SettingsWeb settingsWeb(settings);
@@ -69,24 +79,39 @@ bool peerConnected = false;
 bool hasMessage = false;
 bool initialized = false;
 bool messageError = false;
+bool startupUrlAllowed = true;
 wl_status_t previousWifi = WL_IDLE_STATUS;
+int wifiRows = 0;
+WifiRecovery wifiRecovery;
+std::atomic<uint32_t> wifiDisconnects{0};
 
-void drawControls() {
-    display.fillRect(display.width() - 39, 8, 11, 11, TFT_BLACK);
-    if (messageError) {
-        display.drawLine(display.width() - 38, 9, display.width() - 30, 17, TFT_RED);
-        display.drawLine(display.width() - 30, 9, display.width() - 38, 17, TFT_RED);
+void drawIndicators() {
+    display.fillRect(display.width() - 82, 6, 80, 16, TFT_BLACK);
+    if (activity.active()) {
+        static constexpr int8_t dx[] = {0, 3, 4, 3, 0, -3, -4, -3};
+        static constexpr int8_t dy[] = {-4, -3, 0, 3, 4, 3, 0, -3};
+        int x = display.width() - 73;
+        display.drawCircle(x, 13, 5, TFT_DARKGREY);
+        display.fillCircle(x + dx[activity.frame()], 13 + dy[activity.frame()], 1, TFT_WHITE);
     }
+    if (messageError) {
+        display.drawLine(display.width() - 60, 9, display.width() - 52, 17, TFT_RED);
+        display.drawLine(display.width() - 52, 9, display.width() - 60, 17, TFT_RED);
+    }
+    int wifiX = display.width() - 33;
+    for (int row = 0; row < wifiRows; ++row) {
+        int y = 17 - row;
+        int halfWidth = (20 - y) * 7 / 14 - 1;
+        display.drawFastHLine(wifiX - halfWidth, y, 2 * halfWidth + 1, TFT_GREEN);
+    }
+    display.drawTriangle(wifiX - 7, 6, wifiX + 7, 6, wifiX, 20, TFT_WHITE);
     display.drawCircle(display.width() - 13, 13, 7, TFT_WHITE);
     display.fillCircle(display.width() - 13, 13, 5,
                        peerConnected && previousWifi == WL_CONNECTED ? TFT_GREEN : TFT_BLACK);
-    display.fillRect(8, display.height() - 62, display.width() - 16, 10, TFT_BLACK);
-    if (previousWifi == WL_CONNECTED) {
-        display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-        display.setTextSize(1);
-        display.setCursor(8, display.height() - 62);
-        display.printf("Settings: http://%s", WiFi.localIP().toString().c_str());
-    }
+}
+
+void drawControls() {
+    drawIndicators();
     ButtonLayout layout(display.width(), display.height());
     for (size_t i = 0; i < buttonCount; ++i) {
         int x = layout.x(i);
@@ -103,6 +128,7 @@ void drawControls() {
 class ScreenRenderer : public KilroyScreen::Renderer {
 public:
     void begin() override {
+        startupUrlAllowed = false;
         display.fillRect(0, 0, display.width() - 26, 26, TFT_BLACK);
         display.setViewport(0, 26, KilroyScreen::canvasWidth, KilroyScreen::canvasHeight);
     }
@@ -110,6 +136,9 @@ public:
     void draw(const KilroyScreen::Command &c) override {
         using KilroyScreen::Operation;
         switch (c.op) {
+        case Operation::ClearScreen:
+            display.fillRect(0, 0, KilroyScreen::canvasWidth, KilroyScreen::canvasHeight, TFT_BLACK);
+            break;
         case Operation::Pixel:
             display.drawPixel(c.x1, c.y1, c.color);
             break;
@@ -184,6 +213,7 @@ bool drawWrappedText(const char *text, int width) {
 }
 
 bool drawCanvasText(const char *message) {
+    startupUrlAllowed = false;
     display.fillRect(0, 0, display.width() - 26, 26, TFT_BLACK);
     display.setViewport(0, 26, KilroyScreen::canvasWidth, KilroyScreen::canvasHeight);
     display.fillRect(0, 0, KilroyScreen::canvasWidth, KilroyScreen::canvasHeight, TFT_BLACK);
@@ -214,6 +244,7 @@ public:
     bool status(JsonDocument &state, const char *&) override {
         state["id"] = settings.node;
         state["display"] = true;
+        state["clear_screen"] = true;
         state["text"] = true;
         state["touch"] = true;
         state["canvas_width"] = KilroyScreen::canvasWidth;
@@ -250,7 +281,7 @@ public:
 
 void show(const char *heading, const char *text) {
     display.fillScreen(TFT_BLACK);
-    display.setViewport(8, 8, display.width() - 52, 20);
+    display.setViewport(8, 8, display.width() - 96, 20);
     display.setCursor(0, 0);
     display.setTextColor(TFT_YELLOW, TFT_BLACK);
     display.setTextFont(1);
@@ -264,6 +295,12 @@ void show(const char *heading, const char *text) {
         messageError = true;
     }
     display.resetViewport();
+    if (startupUrlAllowed && previousWifi == WL_CONNECTED) {
+        display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+        display.setTextSize(1);
+        display.setCursor(8, display.height() - 62);
+        display.printf("Settings: http://%s", WiFi.localIP().toString().c_str());
+    }
     drawControls();
 }
 
@@ -397,33 +434,47 @@ void showError(const char *text) {
     queueMessage(message);
 }
 
+void sendError(const SendRequest &request, const char *text) {
+    Message message{};
+    message.kind = Message::Kind::SendError;
+    message.action = !request.result;
+    message.actionId = request.actionId;
+    strlcpy(message.text, text, sizeof(message.text));
+    queueMessage(message);
+}
+
 void sendSwarmMessage(KilroySwarm &swarm, const SendRequest &request) {
+    if (WiFi.status() != WL_CONNECTED) {
+        Serial.println("Cannot send: Wi-Fi disconnected");
+        sendError(request, "Cannot send: Wi-Fi disconnected");
+        return;
+    }
     if (!request.text[0]) {
         Serial.println("Cannot send: empty slash command");
-        showError("Cannot send: empty slash command");
+        sendError(request, "Cannot send: empty slash command");
         return;
     }
     time_t now = time(nullptr);
     if (now < earliestValidTime) {
         Serial.println("Cannot send: waiting for time synchronization");
-        showError("Cannot send: waiting for time sync");
+        sendError(request, "Cannot send: waiting for time sync");
         return;
     }
     char payload[JsonFrames::bufferSize];
     if (!buildMessage(payload, sizeof(payload), settings.node, request.text,
                       static_cast<int64_t>(now))) {
         Serial.println("Cannot build swarm message");
-        showError("Cannot build swarm message");
+        sendError(request, "Cannot build swarm message");
         return;
     }
     auto result = swarm.broadcast(reinterpret_cast<const uint8_t *>(payload), strlen(payload));
     if (!result.valid || result.peers == 0) {
         Serial.println("Cannot send: no connected swarm peers");
-        showError("Cannot send: no connected peers");
+        sendError(request, "Cannot send: no connected peers");
     } else if (result.queued != result.peers) {
         Serial.printf("Swarm message queued for %u of %u peers\n",
                       static_cast<unsigned>(result.queued), static_cast<unsigned>(result.peers));
-        showError("Message could not reach all peers");
+        sendError(request, "Message could not reach all peers");
     } else {
         Serial.printf("%s queued for %u peer(s): %s\n", request.result ? "ESP result" : "ESP action",
                       static_cast<unsigned>(result.queued), request.text);
@@ -450,7 +501,22 @@ void swarmTask(void *) {
     sodium_memzero(seed, sizeof(seed));
     Serial.printf("Swarm: %u bytes free heap after initialization\n",
                   static_cast<unsigned>(ESP.getFreeHeap()));
+    bool wifiConnected = WiFi.status() == WL_CONNECTED && ip != IPAddress(0, 0, 0, 0);
+    uint32_t seenDisconnects = wifiDisconnects.load();
+    IPAddress swarmIp = ip;
     for (;;) {
+        bool connected = WiFi.status() == WL_CONNECTED;
+        if (connected) {
+            IPAddress currentIp = WiFi.localIP();
+            uint32_t disconnects = wifiDisconnects.load();
+            if (!wifiConnected || currentIp != swarmIp || disconnects != seenDisconnects) {
+                uint8_t address[4] = {currentIp[0], currentIp[1], currentIp[2], currentIp[3]};
+                swarm->networkRestored(address);
+                swarmIp = currentIp;
+                seenDisconnects = disconnects;
+            }
+        }
+        wifiConnected = connected;
         swarm->poll();
         SendRequest request{};
         if (xQueueReceive(sendRequests, &request, 0) == pdTRUE) sendSwarmMessage(*swarm, request);
@@ -470,8 +536,9 @@ void handleTouch() {
     if (button < 0 || !activeButtons[button].title[0]) return;
     if (!peerConnected || previousWifi != WL_CONNECTED || !swarmStarted) {
         Serial.println("Cannot send: no connected swarm peers");
-        show("Error", "Cannot send: no connected peers");
+        messageError = true;
         hasMessage = true;
+        drawIndicators();
         return;
     }
     SendRequest request{};
@@ -483,16 +550,54 @@ void handleTouch() {
         Serial.printf("Cannot expand button task: %s\n", templateError);
         messageError = true;
         hasMessage = true;
-        show("Error", templateError);
+        drawIndicators();
         return;
     }
+    request.actionId = ++nextActionId;
     if (xQueueSend(sendRequests, &request, 0) != pdTRUE) {
         Serial.println("Cannot send: request queue is full");
-        show("Error", "Cannot send: request queue full");
+        messageError = true;
         hasMessage = true;
+        drawIndicators();
     } else {
-        show("Kilroy swarm", "Working...");
+        activity.start(millis(), request.actionId);
         hasMessage = true;
+        drawIndicators();
+    }
+}
+
+bool connectSavedWifi() {
+    if (WiFi.status() == WL_CONNECTED) return true;
+    Serial.println("Trying saved Wi-Fi for up to 30 seconds");
+    WifiStartup attempt(millis());
+    wl_status_t initial = WiFi.begin();
+    if (initial == WL_CONNECT_FAILED)
+        Serial.println("Saved Wi-Fi connection could not start; will retry");
+    wl_status_t previous = WL_IDLE_STATUS;
+    for (;;) {
+        wl_status_t status = WiFi.status();
+        if (status != previous) {
+            Serial.printf("Saved Wi-Fi status: %d\n", static_cast<int>(status));
+            previous = status;
+        }
+        bool disconnected = status == WL_DISCONNECTED || status == WL_CONNECT_FAILED ||
+                            status == WL_NO_SSID_AVAIL || status == WL_CONNECTION_LOST;
+        switch (attempt.update(millis(), status == WL_CONNECTED, disconnected)) {
+        case WifiStartup::Action::Connected:
+            Serial.println("Connected to saved Wi-Fi");
+            return true;
+        case WifiStartup::Action::TimedOut:
+            Serial.println("Saved Wi-Fi timed out; opening setup portal");
+            return WiFi.status() == WL_CONNECTED;
+        case WifiStartup::Action::Retry:
+            Serial.println("Retrying saved Wi-Fi");
+            if (WiFi.begin() == WL_CONNECT_FAILED)
+                Serial.println("Saved Wi-Fi retry could not start");
+            break;
+        case WifiStartup::Action::Wait:
+            break;
+        }
+        delay(100);
     }
 }
 }
@@ -503,7 +608,7 @@ void setup() {
     display.init();
     display.setRotation(1);
     display.setTextWrap(true, false);
-    show("Kilroy swarm", "Connecting to Wi-Fi...");
+    show("esp-widget", "Connecting to Wi-Fi...");
 
     messages = xQueueCreate(messageQueueLength, sizeof(Message));
     peerStates = xQueueCreate(1, sizeof(bool));
@@ -527,6 +632,12 @@ void setup() {
         return;
     }
     memcpy(activeButtons, settings.buttons, sizeof(activeButtons));
+    WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+        if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+            ++wifiDisconnects;
+            Serial.printf("Wi-Fi disconnected: reason %u\n", info.wifi_sta_disconnected.reason);
+        }
+    });
     if (!WiFi.mode(WIFI_STA)) {
         Serial.println("Cannot initialize Wi-Fi");
         show("Error", "Cannot initialize Wi-Fi");
@@ -542,6 +653,7 @@ void setup() {
         show("Error", "Cannot read Wi-Fi configuration");
         return;
     }
+    if (!forceWifiPortal) WiFi.persistent(false);
     uint8_t randomBytes[6];
     esp_fill_random(randomBytes, sizeof(randomBytes));
     char portalPassword[13];
@@ -567,17 +679,17 @@ void setup() {
             return;
         }
         char instructions[128];
-        snprintf(instructions, sizeof(instructions), "Join Wi-Fi: %s\nPassword: %s\nOpen: 192.168.4.1",
+        snprintf(instructions, sizeof(instructions), "Join Wi-Fi: %s\nPassword: %s\nOpen: http://192.168.4.1",
                  portalName, portalPassword);
         Serial.printf("Wi-Fi setup portal: %s at 192.168.4.1\n", portalName);
         show("Wi-Fi setup", instructions);
     });
     while (true) {
-        bool connected = forceWifiPortal ? wifiManager.startConfigPortal(portalName, portalPassword)
-                                         : wifiManager.autoConnect(portalName, portalPassword);
-        if (connected) break;
+        if (!forceWifiPortal && hasSavedWifi && connectSavedWifi()) break;
+        if (wifiManager.startConfigPortal(portalName, portalPassword)) break;
+        if (!forceWifiPortal && hasSavedWifi && WiFi.status() == WL_CONNECTED) break;
         Serial.println("Wi-Fi setup stopped or timed out; retrying");
-        show("Kilroy swarm", "Retrying Wi-Fi...");
+        show("esp-widget", "Retrying Wi-Fi...");
         delay(5000);
     }
     if (forceWifiPortal && !clearWifiPortalRequest()) {
@@ -602,23 +714,54 @@ void loop() {
     }
     settingsWeb.process();
     wl_status_t status = WiFi.status();
+    switch (wifiRecovery.update(millis(), status == WL_CONNECTED)) {
+    case WifiRecovery::Action::Reconnect:
+        Serial.println("Wi-Fi recovery: retrying saved network");
+        if (!WiFi.reconnect())
+            Serial.println("Wi-Fi recovery: reconnect could not start; will retry");
+        break;
+    case WifiRecovery::Action::Restart: {
+        Serial.println("Wi-Fi recovery: restarting driver after 60 seconds offline");
+        esp_err_t error = esp_wifi_stop();
+        if (error != ESP_OK) Serial.printf("Wi-Fi recovery: stop failed (%d)\n", error);
+        error = esp_wifi_start();
+        if (error != ESP_OK) Serial.printf("Wi-Fi recovery: start failed (%d)\n", error);
+        if (WiFi.begin() == WL_CONNECT_FAILED)
+            Serial.println("Wi-Fi recovery: connection could not start; will retry");
+        break;
+    }
+    case WifiRecovery::Action::Wait:
+        break;
+    }
+    static uint32_t lastSignalCheck = 0;
     if (status != previousWifi) {
         previousWifi = status;
+        wifiRows = wifiSignalRows(status == WL_CONNECTED,
+                                  status == WL_CONNECTED ? WiFi.RSSI() : 0);
+        lastSignalCheck = millis();
         Serial.printf("Wi-Fi status: %d\n", static_cast<int>(status));
         if (status == WL_CONNECTED) {
             Serial.printf("Wi-Fi connected: %s\n", WiFi.localIP().toString().c_str());
+            esp_err_t error = esp_wifi_set_ps(WIFI_PS_NONE);
+            if (error != ESP_OK) Serial.printf("Could not disable Wi-Fi sleep: %d\n", error);
             configTime(0, 0, "pool.ntp.org", "time.nist.gov");
             if (!hasMessage)
-                show("Kilroy swarm", peerConnected ? "Connected. Waiting for messages..."
+                show("esp-widget", peerConnected ? "Connected. Waiting for messages..."
                                                    : "Joining swarm...");
         } else {
-            if (!hasMessage) show("Kilroy swarm", "Waiting for Wi-Fi...");
+            if (!hasMessage) show("esp-widget", "Waiting for Wi-Fi...");
         }
         drawControls();
     }
+    if (status == WL_CONNECTED && millis() - lastSignalCheck >= 3000) {
+        lastSignalCheck = millis();
+        int rows = wifiSignalRows(true, WiFi.RSSI());
+        if (rows != wifiRows) {
+            wifiRows = rows;
+            drawIndicators();
+        }
+    }
     if (status == WL_CONNECTED && !swarmStarted && KilroyESP::validId(settings.node)) {
-        esp_err_t err = esp_wifi_set_ps(WIFI_PS_NONE);
-        if (err != ESP_OK) Serial.printf("Could not disable Wi-Fi sleep: %d\n", err);
         if (xTaskCreate(swarmTask, "swarm", 32768, nullptr, 1, nullptr) != pdPASS) {
             Serial.println("Cannot create swarm task");
             show("Error", "Cannot create swarm task");
@@ -632,7 +775,7 @@ void loop() {
         if (!hasMessage) {
             const char *statusText = previousWifi != WL_CONNECTED ? "Waiting for Wi-Fi..."
                 : connected ? "Connected. Waiting for messages..." : "Waiting for swarm peers...";
-            show("Kilroy swarm", statusText);
+            show("esp-widget", statusText);
         }
         else
             drawControls();
@@ -647,7 +790,13 @@ void loop() {
             hasMessage = true;
             messageError = true;
             show("Error", message.text);
+        } else if (message.kind == Message::Kind::SendError) {
+            Serial.printf("Swarm send error: %s\n", message.text);
+            if (message.action) activity.stopFor(message.actionId);
+            messageError = true;
+            drawIndicators();
         } else {
+            activity.stop();
             KilroyESP::Command command;
             command.operation = message.operation;
             command.argument = message.text + message.argumentOffset;
@@ -666,13 +815,14 @@ void loop() {
                 Serial.println("Cannot queue ESP result: outbound queue full");
                 messageError = true;
             }
-            if (outcome == KilroyESP::Outcome::Acknowledged) {
-                show("Kilroy swarm", "Acknowledgement received");
-                hasMessage = true;
-            }
             drawControls();
         }
     }
     handleTouch();
+    bool wasActive = activity.active();
+    if (activity.update(millis())) {
+        if (wasActive && !activity.active()) Serial.println("Button activity indicator timed out");
+        drawIndicators();
+    }
     delay(50);
 }

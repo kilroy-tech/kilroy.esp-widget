@@ -187,6 +187,14 @@ int main() {
         assert(!deserializeJson(result, envelope));
         assert(strcmp(result["args"][0]["text"], literal) == 0);
     }
+
+    assert(run(R"(/wa /ww.esp.display kitchen {"version":1,"draw":[{"op":"clearScreen"}]} local)",
+               device) == KilroyESP::Outcome::Success);
+    assert(strncmp(output, "/ww.esp.results ", 16) == 0);
+    assert(!deserializeJson(result, output + strlen("/ww.esp.results ")));
+    assert(result.size() == 3);
+    assert(strcmp(result["status"], "OK") == 0);
+    assert(strcmp(result["msg"], "Display updated") == 0);
     assert(KilroyESP::expandTask(expanded, sizeof(expanded), "No tokens", "kitchen",
                                 "192.168.1.10", "http://192.168.1.10/", error));
     assert(strcmp(expanded, "No tokens") == 0);

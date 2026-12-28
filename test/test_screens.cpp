@@ -22,7 +22,9 @@ public:
     void begin() override { ++begins; }
     void draw(const KilroyScreen::Command &command) override {
         operations.push_back(command.op);
-        if (command.op == KilroyScreen::Operation::FillRect) {
+        if (command.op == KilroyScreen::Operation::ClearScreen) {
+            memset(pixels, 0, sizeof(pixels));
+        } else if (command.op == KilroyScreen::Operation::FillRect) {
             for (int y = command.y1; y < command.y1 + command.height; ++y)
                 for (int x = command.x1; x < command.x1 + command.width; ++x)
                     pixel(x, y, command.color);
@@ -135,6 +137,52 @@ int main() {
     assert(renderer.lastText == "Hello");
     assert(renderer.lastAlignment == KilroyScreen::Alignment::Center);
     assert(renderer.operations.size() == 10);
+
+    TestRenderer expanded;
+    assert(KilroyScreen::canvasHeight >= 170);
+    assert(apply(R"({"version":1,"draw":[
+        {"op":"fillRect","x":0,"y":152,"w":320,"h":18,"color":"#FFFFFF"},
+        {"op":"pixel","x":0,"y":170,"color":"#FF0000"}
+    ]})", expanded, error));
+    assert(expanded.pixels[152][0] == 0xffff);
+    assert(expanded.pixels[169][319] == 0xffff);
+    assert(!apply(R"({"version":1,"draw":[
+        {"op":"pixel","x":0,"y":340,"color":"#FFFFFF"}
+    ]})", expanded, error));
+
+    assert(apply(R"({"version":1,"draw":[
+        {"op":"fillRect","x":0,"y":0,"w":320,"h":170,"color":"#FFFFFF"}
+    ],"buttons":[{"slot":1,"label":"Keep","send":"/wa keep"}]})", expanded, error));
+    assert(apply(R"({"version":1,"draw":[{"op":"clearScreen"}]})", expanded, error));
+    for (const auto &row : expanded.pixels)
+        for (auto pixel : row) assert(pixel == 0);
+    assert(expanded.labels[0] == "Keep" && expanded.payloads[0] == "/wa keep");
+    assert(apply(R"({"version":1,"draw":[
+        {"op":"pixel","x":0,"y":0,"color":"#FFFFFF"},
+        {"op":"clearScreen"},
+        {"op":"pixel","x":319,"y":169,"color":"#00FF00"}
+    ]})", expanded, error));
+    assert(expanded.pixels[0][0] == 0 && expanded.pixels[169][319] == 0x07e0);
+    int beforeInvalidClear = expanded.begins;
+    assert(!apply(R"({"version":1,"draw":[
+        {"op":"clearScreen"},{"op":"unknown"}
+    ],"buttons":[{"slot":1,"enabled":false}]})", expanded, error));
+    assert(expanded.begins == beforeInvalidClear && expanded.pixels[169][319] == 0x07e0);
+    assert(expanded.labels[0] == "Keep");
+    assert(!apply(R"({"version":1,"draw":[{"op":"clearScreen"}],
+        "buttons":[{"slot":5,"enabled":false}]})", expanded, error));
+    assert(expanded.begins == beforeInvalidClear && expanded.pixels[169][319] == 0x07e0);
+    assert(apply(R"({"version":1,"draw":[
+        {"op":"clearScreen"},{"op":"pixel","x":1,"y":1,"color":"#FFFFFF"},{"op":"clearScreen"}
+    ],"buttons":[{"slot":1,"label":"New","send":"/wa new"}]})", expanded, error));
+    assert(expanded.pixels[1][1] == 0 && expanded.labels[0] == "New");
+    assert(expanded.payloads[0] == "/wa new");
+    std::string clears = R"({"version":1,"draw":[{"op":"clearScreen"})";
+    for (size_t i = 1; i < KilroyScreen::maxCommands; ++i) clears += R"(,{"op":"clearScreen"})";
+    assert(apply(clears + "]}", expanded, error));
+    beforeInvalidClear = expanded.begins;
+    assert(!apply(clears + R"(,{"op":"clearScreen"}]})", expanded, error));
+    assert(expanded.begins == beforeInvalidClear);
 
     const int begins = renderer.begins;
     const size_t operations = renderer.operations.size();

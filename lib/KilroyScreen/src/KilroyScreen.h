@@ -8,7 +8,7 @@ namespace KilroyScreen {
 constexpr char contentType[] = "application/vnd.kilroy.screen+json";
 constexpr char payloadType[] = "kilroy-screen";
 constexpr int canvasWidth = 320;
-constexpr int canvasHeight = 152;
+constexpr int canvasHeight = 170;
 constexpr size_t maxCommands = 32;
 constexpr size_t buttonCount = 4;
 constexpr size_t maxLabelBytes = 10;
@@ -16,7 +16,7 @@ constexpr size_t maxSendBytes = 255;
 constexpr size_t maxTextBytes = 255;
 constexpr size_t jsonDocumentCapacity = 8192;
 
-enum class Operation { Pixel, Line, FillRect, Rect, RoundRect, Circle, Ellipse, Triangle, Text };
+enum class Operation { Pixel, Line, FillRect, Rect, RoundRect, Circle, Ellipse, Triangle, Text, ClearScreen };
 enum class Alignment { Left, Center, Right };
 enum class EmbeddedResult { NotScreen, Screen, NoMemory };
 

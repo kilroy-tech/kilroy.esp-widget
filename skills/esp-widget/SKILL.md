@@ -1,237 +1,276 @@
 SKILL_ID esp-widget
 SKILL_TEXT
 
-# esp-widget: ESP WebWidget Communication
+# esp-widget: ESP and CYD Display Communication
 
-This Kilroy skill describes slash-command communication with ESP devices,
-including CYD displays and future headless sensor devices.
+Communicate with physical ESP32 widgets and the software-only `cyd-widget`
+using the same `/ww.esp.*` protocol. Both current CYD implementations provide a
+320 x 170 drawing canvas and four message buttons, with no named sensors.
+Other ESP devices may have different capabilities; query status rather than
+assuming a display or sensor exists.
 
-All devices use `/ww.esp.<command>` with their ID as the first argument.
-The CYD uses its saved node name as its ID. IDs are 1-31 ASCII letters, digits,
-underscores or hyphens, compared case-insensitively. Each device in a swarm must
-have a different ID. There is no wildcard device mode.
+## Identity and setup
 
-When the AI sends through the webwidget bridge, output only a single line:
+Every device/widget on a swarm needs a distinct ID: 1-31 ASCII letters, digits,
+underscores or hyphens. Target IDs match case-insensitively; command names,
+drawing opcodes and template tokens use the exact spelling documented here.
+There is no wildcard target.
+
+- **Physical device:** its saved node name is the ID. Configure it using the
+  settings URL shown at startup or returned by status.
+- **Browser cyd-widget:** launch through Kilroy's managed WebWidget launcher at
+  `/kilroypublic/webwidgets/cyd-widget/index.html`. Let the launcher supply
+  bootstrap credentials; supply `id=kitchen` through `additional_search_args`
+  when using the webwidget open tool. Saved settings override the launch ID;
+  otherwise the default is `cyd-test-001`. Supply `id` only once. The ID is not
+  the SDK process alias. Click the header ID to edit settings. Opening a settings
+  URL alone does not provide the managed bootstrap needed for messaging.
+
+## Commands and routing
+
+When sending through the AI WebWidget bridge, emit only the command as one line:
 
 ```text
-/wa /ww.esp.display kitchen {"version":1,"draw":[{"op":"text","x":12,"y":10,"text":"Hello","color":"#FFFFFF"}]}
+/wa /ww.esp.status kitchen
 ```
 
-Do not add commentary, Markdown fences, quotes or manual escaping to the actual
-message. The bridge normally strips `/wa`; the device accepts either form so
-a direct same-swarm pipeline also works. All transport messages are text/plain.
-Raw JSON, ordinary chat, other namespaces, commands for other IDs and result
-messages are ignored without changing the canvas or emitting a reply.
+Do not add commentary, Markdown fences, surrounding quotes or manual escaping.
+The bridge normally strips `/wa`; both implementations accept either one outer
+`/wa` or an unwrapped command. Transport is `text/plain`. Ordinary chat, raw
+JSON, other namespaces, result messages and commands for other IDs are ignored.
 
-| Command | Arguments after the command | Behavior |
+| Command | Arguments | Behavior |
 |---|---|---|
-| `/ww.esp.display` | `<id> <screen-json> [local]` | Validate and apply additive drawing and button updates. |
-| `/ww.esp.text` | `<id> [--local] <plain text>` | Replace the canvas with word-wrapped text, keeping buttons unchanged. |
-| `/ww.esp.status` | `<id> [local]` | Report installed capabilities, limits, button labels and current state. |
-| `/ww.esp.sensor` | `<id> <name> [local]` | Read a named sensor when installed; otherwise return ERR. |
-| `/ww.esp.help` | `[id] [local]` | Return command help. Without an ID, all participating ESP devices may reply. |
-| `/ww.esp.ack` | `<id> <event-id> [local]` | Receive an acknowledgement for a caller-defined event; never reply to an ack. |
+| `/ww.esp.display` | `<id> <screen-json> [local]` | Apply incremental graphics and button updates. |
+| `/ww.esp.text` | `<id> [--local] <plain text>` | Replace the canvas with wrapped white size-2 text on black; preserve buttons. |
+| `/ww.esp.status` | `<id> [local]` | Report capabilities, limits and current state. |
+| `/ww.esp.help` | `[id] [local]` | Return help; without an ID, all compatible participants may reply. |
+| `/ww.esp.sensor` | `<id> <name> [local]` | Read an installed sensor; return ERR if unavailable. |
+| `/ww.esp.ack` | `<id> <event-id> [local]` | Stop activity without changing the canvas; never reply, even for an invalid ack. |
 
-The current CYD has a display and touch buttons, and **no named sensors**.
-Future devices can provide named sensor readings or omit display support.
-Status also includes `ip` and `settings_url` (null when Wi-Fi is disconnected).
-Use status to learn capabilities; never assume a temperature or motion sensor
-exists. Unsupported commands/capabilities and invalid addressed arguments return
-ERR. Missing IDs are ignored except for help.
+Use targeted help to avoid replies from every widget. Missing targets are ignored
+except for help. A final `local` omits `/wa` from results. For text, use only
+leading `--local`; a trailing word `local` is literal message text.
 
 ## Results and sequencing
 
-After an addressed command completes, the device emits:
+Addressed commands other than ack return the existing result format:
 
 ```text
 /wa /ww.esp.results {"id":"kitchen","status":"OK","msg":"Display updated"}
 /wa /ww.esp.results {"id":"kitchen","status":"ERR","msg":"invalid drawing command arguments"}
 ```
 
-Results use exactly `id`, `status` (`OK` or `ERR`) and `msg`, matching the
-Radio Paradise webwidget convention. For status or sensor data, `msg` is a
-JSON-stringified object. A final `local` argument removes `/wa` from results,
-leaving `/ww.esp.results ...` on the current swarm. For `text`, use `--local`
-before the message instead; a trailing word `local` is always literal text.
+Results have exactly `id`, `status` (`OK` or `ERR`) and `msg`. Error wording may
+vary. Status and sensor data are JSON-stringified objects inside `msg`.
+Local results start with `/ww.esp.results` instead.
 
-Wait for the actual matching device result before claiming success or sending
-the next screen fragment. A transport send acknowledgement is not a display
-result. Only one command per device should be outstanding; there is no
-request-ID cache or duplicate suppression. Retry only with awareness that a
-display may already have been applied. Use an AI-side timeout for lost replies.
-Ack commands never emit a result, including invalid/stale acknowledgements.
+Wait for the matching ID's actual result before claiming success or sending the
+next fragment. Keep one command outstanding per target. Transport acknowledgements
+are not rendering results or delivery receipts. There is no request-ID cache,
+duplicate suppression or multi-message transaction; retries can reapply drawing
+and other peers' commands can interleave. Use an AI-side timeout for missing replies.
 
-## Plain text responses
+## Drawing
 
-For a direct LLM response without drawing JSON, output:
+Send a version-1 object after `/ww.esp.display <id> `. `draw` and `buttons`
+are optional arrays; empty arrays and button-only updates are valid, but explicit
+`null` is not. No `type` field is required. Do not send `background`.
+Compact the actual transmitted JSON to one line.
 
-```text
-/wa /ww.esp.text kitchen Bitcoin is currently $97,420, up 2.84% today.
-```
+For larger scenes, send button definitions in a separate button-only display
+message to leave more room for graphics. Wait for each result before continuing.
+Combined drawing/button updates remain valid when they fit and should be used
+when the changes need to apply together.
 
-Everything after the ID (or optional leading `--local`) is literal message text:
-no JSON parsing, quote removal, template expansion or Markdown interpretation.
-Quotes and braces are displayed as text. An empty or whitespace-only message
-returns ERR. The exact leading token `--local` is reserved as the routing option.
-
-The device clears the 320 x 152 canvas, displays white monospaced size-2 text
-with word wrapping on black, and keeps existing button definitions. Explicit
-line breaks are preserved when supplied through the text transport. Overlong
-words split; text beyond the canvas is clipped, with no scrolling or pagination.
-The usual complete-envelope byte limit applies.
-
-After display, it returns `{"id":"kitchen","status":"OK","msg":"Text displayed"}`
-through `/wa /ww.esp.results`, or `/ww.esp.results` for `--local`. A successful
-text command replaces the button's "Working..." notice. Devices without text
-display support return ERR.
-
-For a same-swarm response without the AI bridge:
-
-```text
-/ww.esp.text kitchen --local This response stays in the current swarm.
-```
-
-## Screen JSON
-
-Append the following object after `/ww.esp.display <id> ` (and prepend `/wa `
-when sending from the AI through the bridge). Compact it to a single line.
-There is no required `"type"` field in the screen object:
+Example new screen:
 
 ```json
 {
   "version": 1,
   "draw": [
-    {"op":"fillRect","x":0,"y":0,"w":320,"h":152,"color":"#101820"},
+    {"op":"clearScreen"},
     {"op":"text","x":12,"y":10,"text":"WEATHER","size":2,"color":"#FFFFFF"},
-    {"op":"line","x1":12,"y1":32,"x2":308,"y2":32,"color":"#4FA3FF"},
     {"op":"circle","x":48,"y":82,"radius":22,"fill":"#FFD000"},
-    {"op":"text","x":90,"y":60,"text":"72 F","size":3,"color":"#FFFFFF"},
-    {"op":"text","x":90,"y":96,"text":"Sunny","size":2,"color":"#A0C8FF"}
+    {"op":"text","x":90,"y":60,"text":"72 F","size":3,"color":"#FFFFFF"}
   ],
   "buttons": [
-    {"slot":1,"label":"Refresh","send":"/wa weather"},
-    {"slot":2,"label":"Forecast","send":"/wa forecast"},
+    {"slot":1,"label":"Refresh","send":"/wa Get weather for {{id}}. Reply with /wa /ww.esp.text {{id}} <summary>."},
+    {"slot":2,"enabled":false},
     {"slot":3,"enabled":false},
     {"slot":4,"enabled":false}
   ]
 }
 ```
 
-The receiver reads the text of the first message argument. The complete Kilroy
-message, including the slash command, device ID and escaped JSON text, must fit the 3047-byte limit. Compact
-the JSON or split drawings across messages if necessary.
-
-## Incremental drawing
-
-Screen messages draw **on top of the existing canvas**, in command order.
-There is no automatic clear. To start a new screen, make the first command a
-`fillRect` covering the canvas, as in the example. Do not send a `background`
-field.
-
-Split a complex drawing into several complete screen messages. Send them in
-order on the same connection. For example, this later message adds a label
-without clearing or modifying the buttons:
+After its OK result, this later display adds content without clearing pixels or
+changing buttons:
 
 ```json
 {
   "version": 1,
   "draw": [
-    {"op":"text","x":12,"y":128,"text":"Humidity: 45%","size":1,"color":"#FFFFFF"}
+    {"op":"text","x":12,"y":140,"text":"Humidity: 45%","color":"#A0C8FF"}
   ]
 }
 ```
 
-Send each later object with `/ww.esp.display <id> ` too. Commands from other
-peers may interleave; there is no multi-message transaction. A successful display
-result is sent only after all rendering and button updates have completed.
-The display's "Working..." notice replaces the current display, so include a
-full-canvas `fillRect` when starting a new screen after a button request.
+Drawing is additive, ordered and clipped to the canvas, never header indicators
+or buttons. The origin is upper-left; x increases right and y increases down.
+The physical device's startup settings URL occupies the canvas and may be erased.
 
-## Canvas and commands
+### clearScreen
 
-The canvas is 320 pixels wide by 152 pixels high. Its origin `(0,0)` is the
-upper-left; positive x goes right and positive y goes down. Drawing outside the
-canvas is clipped and cannot overwrite the connection indicator, settings URL,
-or buttons. Coordinates are integers: x values must be -320 through 639 and y
-values -152 through 303. Widths must be 1–640 and heights 1–304.
+Start a new drawing with `{"op":"clearScreen"}`; omit it for incremental updates.
+It clears the complete canvas to black, preserving buttons unless that display
+also explicitly updates them. It executes at its position in `draw`: earlier
+pixels are erased and later commands draw on black. Multiple clears are allowed
+and count toward the 32-operation limit.
 
-Colors are exactly `#RRGGBB`, with upper- or lowercase hexadecimal digits.
-Colors are converted to RGB565; alpha and named colors are not supported.
+In the browser, `clearScreen` also starts a fresh restorable drawing context;
+restoration is best-effort and does not affect command success.
 
-| `op` | Required fields | Meaning |
-|---|---|---|
-| `pixel` | `x`, `y`, `color` | Draw one pixel. |
-| `line` | `x1`, `y1`, `x2`, `y2`, `color` | Draw a line between two points. |
-| `fillRect` | `x`, `y`, `w`, `h`, `color` | Fill a rectangle. |
-| `rect` | `x`, `y`, `w`, `h`, `fill` and/or `stroke` | Fill and/or outline a rectangle. |
-| `roundRect` | Rectangle fields plus `radius` | Fill and/or outline a rounded rectangle. Radius is 0 through half the smaller dimension. |
-| `circle` | Center `x`, `y`, `radius`, `fill` and/or `stroke` | Fill and/or outline a circle. Radius is 0–320. |
-| `ellipse` | Center `x`, `y`, `rx`, `ry`, `fill` and/or `stroke` | Fill and/or outline an ellipse. `rx` is 1–320 and `ry` is 1–152. |
-| `triangle` | `x1`, `y1`, `x2`, `y2`, `x3`, `y3`, `fill` and/or `stroke` | Fill and/or outline a triangle. |
-| `text` | `x`, `y`, `text`, `color` | Draw one line of text. |
+```text
+/wa /ww.esp.display kitchen {"version":1,"draw":[{"op":"clearScreen"}]}
+```
 
-`fill` and `stroke` are colors. Shapes with both are filled first, then
-outlined. `text` accepts optional integer `size` 1–4 (default 1) and `align`
-`"left"`, `"center"`, or `"right"` (default `"left"`). The x coordinate is
-the corresponding left, center, or right anchor; y is the top. Text uses the
-basic GLCD font, is transparent, does not wrap, and must be printable ASCII
-without line breaks, at most 255 bytes. Draw separate lines with separate
-commands.
+The entire display is validated before any changes, including clears. Invalid
+later drawing or button updates prevent the clear too. There is only the normal
+single display result, emitted after drawing/button updates complete.
+
+Use `fillRect` to paint, erase or redraw rectangular regions, including the whole
+canvas when needed. For a nonblack new background, paint it after `clearScreen`;
+`fillRect` is not the new-drawing marker. Both current implementations report
+`clear_screen:true`; check status before using it on older implementations.
+
+### Operations and bounds
+
+Colors are exactly `#RRGGBB`, quantized to RGB565. Alpha and named colors are
+unsupported. All numeric fields are integers.
+
+| `op` | Fields besides `op` |
+|---|---|
+| `clearScreen` | None |
+| `pixel` | `x,y,color` |
+| `line` | `x1,y1,x2,y2,color` |
+| `fillRect` | `x,y,w,h,color` |
+| `rect` | `x,y,w,h,fill` and/or `stroke` |
+| `roundRect` | Rectangle fields plus `radius` |
+| `circle` | `x,y,radius,fill` and/or `stroke` |
+| `ellipse` | `x,y,rx,ry,fill` and/or `stroke` |
+| `triangle` | `x1,y1,x2,y2,x3,y3,fill` and/or `stroke` |
+| `text` | `x,y,text,color`; optional `size,align` |
+
+For the 320 x 170 canvas: x coordinates are -320 through 639; y coordinates
+-170 through 339; widths 1-640; heights 1-340; circle radius 0-320; ellipse
+`rx` 1-320 and `ry` 1-170. Rounded-rectangle radius is
+0 through floor(min(w,h)/2). Shapes fill before outlining; bare `color` cannot
+replace `fill`/`stroke`.
+
+Drawing text is transparent, unwrapped printable ASCII, at most 255 bytes.
+`size` is 1-4 (default 1); `align` is `left`, `center` or `right` (default left).
+x is the alignment anchor and y is the top. The GLCD font advances six pixels
+per character with eight-pixel line height at size 1. Draw separate lines with
+separate commands. Raster edges may differ between browser and hardware.
+
+## Plain text
+
+```text
+/wa /ww.esp.text kitchen The current temperature is 72 F.
+/ww.esp.text kitchen --local This stays in the current swarm.
+```
+
+After the target and optional leading `--local`, separator whitespace is consumed
+and the remaining text is literal: no JSON parsing, quote removal, template
+expansion or Markdown interpretation. Internal whitespace and explicit line breaks
+are preserved. Empty or whitespace-only messages return ERR.
+
+Text clears the canvas to black, wraps words in white size-2 bitmap text, splits
+overlong words and clips overflow without scrolling or pagination. Buttons remain
+unchanged. Use ASCII for predictable display. Success returns `msg:"Text displayed"`.
 
 ## Buttons
 
-`buttons` is optional and contains at most one update per slot, numbered 1–4.
+Four fixed slots are numbered 1-4. Each display may update each slot at most once.
 An enabled button requires a nonempty `label` of at most 10 printable ASCII
-characters and a nonempty `send` string of at most 255 UTF-8 bytes. `enabled`
-defaults to `true`. To disable a slot, send only its slot and
-`"enabled": false`. Omitted slots are unchanged.
+characters and nonempty `send` of at most 255 UTF-8 bytes. `enabled` defaults to
+true and must be boolean when supplied. Disable with only
+`{"slot":3,"enabled":false}`. Omitted slots are unchanged; disabled slots stay
+blank and inactive without moving other buttons.
 
-Pressing an enabled button sends its configured `send` text **verbatim**, except
-for the token substitutions described below. The firmware does not add or remove
-`/wa` or any other slash command, trim whitespace, add device/button/event IDs,
-or append prompt or response instructions. Include any required routing prefix,
-device identity and desired response instructions in `send` itself.
+A button-only update leaves the drawing canvas unchanged:
 
-For example, `/wa Get weather for {{id}}. Reply with /wa /ww.esp.text {{id}} <weather summary>.`
-is sent with only `{{id}}` substituted. `/ww.rp.pause kitchen` is sent unchanged.
-Plain text is also sent unchanged; it is not automatically routed to the AI.
+```text
+/wa /ww.esp.display kitchen {"version":1,"buttons":[{"slot":2,"label":"Forecast","send":"/wa Get tomorrow's forecast for {{id}}."}]}
+```
 
-The display shows "Working..." after a press. A text/display/ack command or send
-error replaces it. Buttons are not blocked awaiting replies, and there is no
-automatic reply timeout or generated event ID. If an acknowledgement is requested
-in the configured text, the caller supplies its event ID. Ack commands do not
-generate results or require a firmware-generated pending event.
+Presses send the configured text **verbatim except token substitution**. No slash
+prefix, device/button/event ID, prompt instructions or whitespace changes are
+added. Include any `/wa` routing and desired response instructions yourself.
+Ordinary text is not automatically routed to the AI.
 
-Definitions are temporary and revert to saved settings on reboot. The settings
-page shows the saved defaults, not temporary remote changes.
+Tokens are exact and case-sensitive, expanded once when pressed:
 
-Both saved button messages and remotely defined `send` tasks support exact,
-case-sensitive tokens `{{id}}`, `{{ip}}`, and `{{settings_url}}`. Values are
-substituted when the button is pressed; all other text is preserved exactly.
-For example: `Open settings for {{id}} at {{settings_url}}`.
-Expansion is single-pass; unknown or unclosed tokens and oversized expanded
-messages produce a visible error and are not sent. The 255-byte limit applies
-to the stored template, with separate bounds on the expanded outbound message.
+| Token | Physical device | Browser cyd-widget |
+|---|---|---|
+| `{{id}}` | Configured target ID | Configured target ID |
+| `{{ip}}` | Current Wi-Fi IP | Unavailable: error, no send |
+| `{{settings_url}}` | Device HTTP settings URL | Browser settings URL with ID and `#settings`, excluding bootstrap credentials |
 
-To disable a default button in the settings page, clear both its Title and
-Message and save. There is no separate boolean field in saved settings;
-both empty strings are equivalent to a remote `enabled:false`. A disabled
-slot remains visible as a blank inactive button; other slots do not move.
+Unknown/unclosed tokens and oversized expansions fail visibly without sending.
+Substituted values are not expanded recursively. Templates may contain Unicode
+and line breaks; drawing text has the stricter ASCII rules above. Keep tasks
+concise: sending definitions separately leaves room in incoming display messages
+but does not reduce the size of the outgoing task after token expansion.
 
-## Limits and failure behavior
+A spinner runs without changing the canvas. It stops on the next addressed
+command, a matching send failure, or 30 seconds after the latest press. Unrelated
+traffic does not stop it. Buttons do not wait for replies; the timeout does not
+cancel requests or establish delivery. No event ID is generated automatically.
+If requesting an ack in a task, supply your own event ID.
 
-- Each complete serialized Kilroy message must be at most **3047 UTF-8 bytes**.
-  This includes the command prefix, device ID and envelope escaping.
-  Split longer screens into multiple addressed messages.
-- At most **32 drawing commands** and **four button updates** per message.
-- Include only the documented fields and keep JSON compact; the device also
-  has a bounded JSON parser.
-- A malformed screen, unknown operation, unsupported version, invalid
-  argument, or duplicate button slot rejects that entire screen message
-  without applying any of its drawing or button changes. Errors are logged on
-  the display's serial console and indicated by a red X beside the connection
-  indicator. Addressed failures also return ERR. The X clears after the next
-  successfully processed command. Oversized or unparseable outer frames may
-  have no recoverable target, so a correlated result cannot be guaranteed.
-- There is no sender allowlist. Any participant able to send to the device can
-  draw and redefine its buttons; use a trusted swarm.
+Saved settings define defaults; remote updates do not overwrite them. Clear both
+saved label/title and message to disable a default button.
+
+## Platform differences
+
+- **Physical device:** settings save restarts the device; reboot restores saved
+  buttons and does not restore drawings. Wi-Fi strength and open swarm peers have
+  separate indicators. Send failures set the red X and log to serial without
+  replacing the canvas.
+- **Browser:** settings save replaces active defaults without clearing pixels.
+  Refresh restoration is a best-effort user convenience, separate from drawing
+  and button command processing. Persistence overflow or storage failures must
+  not prevent valid updates from appearing or turn a successful update into ERR;
+  agents do not need to track storage budgets or reset drawings for persistence.
+  Commands sent while the UI is absent are not rendered or replayed. Connection
+  means SDK readiness, not confirmed peers. Errors have a dismissible overlay and
+  red X. Startup, disconnection or settings saves may temporarily disable controls.
+
+These persistence differences do not change the shared drawing command syntax.
+
+## Status, limits and errors
+
+Request `/wa /ww.esp.status <id>` and JSON-parse `msg`. Shared fields include
+`id`, `display`, `text`, `touch`, `canvas_width`, `canvas_height`, `clear_screen`,
+`max_message_bytes`, `max_draw_commands`, `connected`, `message_error`, `sensors`
+and four `buttons` entries with `slot,label,enabled`.
+
+Physical status also provides `max_peers` (currently 8), `ip` and `settings_url`;
+the latter two are null without Wi-Fi. Browser `max_peers` and `ip` are null;
+`settings_url` opens browser settings. Browser-only fields include
+`connection_scope:"sdk-transport"`, `message_limit_scope:"command-text"`,
+`drawing_context_active`, `max_drawing_context_bytes` and read-only `pdAlias`.
+
+- At most **32 drawing operations**, including clears, and **four unique button
+  updates** per display.
+- Hardware limits each **complete escaped Kilroy envelope to 3047 UTF-8 bytes**;
+  browser limits **command text to 3047 bytes**. Use the stricter hardware budget
+  for shared messages: allow for prefix, ID, metadata and escaping. Compact JSON
+  and split large drawings into acknowledged fragments.
+- Malformed screens, unsupported versions, unknown operations, invalid arguments
+  and duplicate slots reject the entire display without changing pixels/buttons.
+  Addressed failures return ERR, except ack never replies. Oversized or malformed
+  outer transport frames may have no recoverable target and no result.
+- The next successfully processed command clears the red error indicator.
+  There is no sender allowlist; use a trusted swarm.

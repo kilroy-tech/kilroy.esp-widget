@@ -17,20 +17,37 @@ controller on pins 25 (clock), 32 (MOSI), 39 (MISO), and 33 (CS), using a
 separate hardware SPI bus. TFT_eSPI's missing `TOUCH_CS` warning is expected;
 touch is handled by the separate XPT2046 library.
 
-A green indicator in the upper-right means at least one peer stream is open;
-it has a black fill otherwise. A red X to its left indicates an incoming message
+The upper-right inverted triangle shows Wi-Fi signal strength, filling green
+from the bottom as RSSI rises from -90 to -50 dBm. It is black when disconnected
+and is refreshed every three seconds while connected. The adjacent circle is
+green when Wi-Fi is connected and at least one swarm peer stream is open; it is
+black otherwise. A black circle can simply mean no other peer is online,
+not that the device failed to join. Discovery is retried every 10 seconds without
+peers (30 seconds with peers), and DHT bootstrap is refreshed every 30 seconds
+while no peer is open. After
+Wi-Fi reconnects or its IP address changes, the app refreshes its local address,
+closes stale streams and refreshes bootstrap, discovery and announcement, including
+after brief disconnections. In addition to SDK automatic reconnection, the app
+retries Wi-Fi every 10 seconds offline and restarts the Wi-Fi driver every
+60 seconds if recovery stalls, without erasing credentials or rebooting the app.
+Runtime recovery continues indefinitely without entering the setup portal.
+Disconnect reasons and recovery failures are logged to serial.
+A red X to the left indicates an incoming message
 processing error or truncation; it clears after the next successfully processed
 command. Messages without a text argument and unrelated swarm traffic are ignored without setting the X.
 The bottom buttons broadcast their configured text using
-the configured node name. After a button press, the display shows "Working..."
-until an addressed text/display/ack response or send error replaces it. Buttons
+the configured node name. After a button press, a status-bar spinner runs without
+changing the canvas. It stops on the next addressed command, a send failure, or
+30 seconds after the most recent press. It is an activity indicator, not a
+delivery receipt; unrelated swarm traffic does not stop it. Buttons
 send their configured text verbatim except for token substitutions. The firmware
 does not add/remove slash prefixes, trim text or append identities or instructions.
 Configure any `/wa` routing and response instructions in the button text itself.
-Buttons are not gated on a reply, and no automatic reply timeout is imposed. Sending requires
+Buttons are not gated on a reply; the spinner timeout does not cancel a request.
+Sending requires
 an open peer and an NTP-synchronized clock for the envelope's Unix timestamp.
-Failure to send is shown on screen and logged to serial. A queued write is not
-a delivery receipt.
+Send failures are indicated by the red X and logged to serial without replacing
+the canvas. A queued write is not a delivery receipt.
 
 ## Slash command processing
 
@@ -58,10 +75,15 @@ commands or capabilities return ERR, except that ack never emits a result.
 
 The display accepts incremental graphics and temporary button definitions
 as `/ww.esp.display <id> <json>` in the text of ordinary Kilroy messages; no special
-transport fields or MIME type are needed. Each screen message draws on the existing 320 × 152
-canvas; use an explicit `fillRect` to clear it. Remote button definitions last
+transport fields or MIME type are needed. Each screen message draws on the existing 320 × 170
+canvas; start a new screen with `{"op":"clearScreen"}` to clear it to black.
+Use `fillRect` to paint, erase or redraw rectangular regions, including the
+entire canvas when needed; it is not the new-screen command.
+Clear executes in drawing order, preserves buttons
+unless explicitly updated, and counts toward the 32-command limit. Status reports
+`clear_screen:true`. Remote button definitions last
 until changed or restarted and do not alter saved settings. Unaddressed raw JSON and
-ordinary chat no longer update the display. "Working..." replaces the current display. The complete sender syntax is in
+ordinary chat no longer update the display. The complete sender syntax is in
 [SKILL.md](skills/esp-widget/SKILL.md); the reusable graphics parser is in
 [KilroyScreen](lib/KilroyScreen/). Any peer able to send to the device can
 draw and change its temporary buttons; there is no sender allowlist.
@@ -71,7 +93,7 @@ For plain text responses, use `/ww.esp.text <id> [--local] <plain text>` (prepen
 word-wrapped white monospaced text on black without changing the buttons, then
 returns a `Text displayed` result. Text is literal, not JSON; a trailing `local`
 is not a routing option. Empty text returns an error. Text beyond the canvas is
-clipped without scrolling. A successful text response replaces "Working...".
+clipped without scrolling.
 
 The saved node name is the command-routing device ID, compared case-insensitively.
 Use a different ID on each device, with 1-31 ASCII letters, digits, underscores or hyphens.
@@ -117,8 +139,9 @@ the button does not line up.
 
 ## Configuration
 
-On startup the device tries its saved Wi-Fi network. If it has no saved
-credentials or cannot connect, it starts a password-protected `Kilroy-XXXX`
+On startup the device tries its saved Wi-Fi network for up to 30 seconds,
+retrying failed or disconnected attempts at 10-second intervals. If it has no
+saved credentials or still cannot connect, it starts a password-protected `Kilroy-XXXX`
 setup hotspot. Join that hotspot using the password shown on the display.
 The captive portal should open automatically; if it does not, browse to
 `http://192.168.4.1` and select the Wi-Fi network. The setup password changes
@@ -127,8 +150,11 @@ minutes, the device retries the saved network automatically. A device without
 saved credentials, or one explicitly put into Wi-Fi setup, keeps the hotspot
 open for configuration.
 
-Once connected, open the settings URL displayed above the buttons from a
-device on the same network. Set the node name, swarm name, and button titles
+Once connected, open the settings URL initially displayed above the buttons from a
+device on the same network. The URL is part of the drawing canvas: later
+content can overwrite it, and control refreshes do not restore it. Request
+`/ww.esp.status <id>` to retrieve `settings_url` after it disappears. Set the
+node name, swarm name, and button titles
 and messages, then save. Saving restarts the display to join the selected
 swarm. Choose **Cancel** to discard unsaved changes without restarting. Both
 confirmation pages provide a link to edit settings again; after saving, wait
@@ -189,6 +215,9 @@ same task. Callbacks run on that task; received bytes are a stream, not complete
 messages, and callback data is valid only during the callback. The consuming
 application must provide its own framing and message processing. A successful
 broadcast queues bytes for open peers; it does not confirm delivery.
+After Wi-Fi reconnects or its IPv4 address changes, call `networkRestored()`
+with the current address from that same task to refresh discovery and close
+stale streams.
 
 The library currently supports eight concurrent peers, including pending
 connections, and has no stop/restart API. It uses the SDK's libsodium and

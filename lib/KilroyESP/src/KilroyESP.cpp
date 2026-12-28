@@ -183,7 +183,9 @@ Outcome execute(const Command &command, const char *deviceId, Capabilities &capa
                       "/ww.esp.status <id> [local]; "
                       "/ww.esp.sensor <id> <name> [local]; /ww.esp.ack <id> <event-id> [local]; "
                       "/ww.esp.help [id] [local]. Results: {id,status:OK|ERR,msg}. "
-                      "Display and sensors depend on device capabilities. Ack never replies.";
+                      "Display and sensors depend on device capabilities. "
+                      "Display draw opcode clearScreen clears to black, preserving buttons; "
+                      "check status clear_screen for support. Ack never replies.";
         }
     }
     if (!ok && !error) error = "ESP command failed";

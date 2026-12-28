@@ -9,7 +9,12 @@ Implement `begin()`, `draw()`, `button()`, and `end()`, then pass the
 parsed screen payload to `KilroyScreen::render()`. The library validates the
 entire object before invoking the renderer and returns an error string on
 failure. `begin()` must preserve existing canvas contents: screen messages are
-incremental, and an explicit `fillRect` clears the canvas.
+incremental. `{"op":"clearScreen"}` clears the canvas to black at its position
+in the drawing sequence without changing buttons. Renderers must handle
+`Operation::ClearScreen` by clearing only the drawing surface, not controls.
+Start new screens with `clearScreen`. Use `fillRect` to paint, erase or redraw
+rectangular regions, including the entire canvas if needed. To use a nonblack
+background on a new screen, paint it after `clearScreen`.
 
 The ESP app now accepts screens only through addressed `/ww.esp.display` commands,
 using [KilroyESP](../KilroyESP/). Its screen JSON is passed directly to `render()`.
