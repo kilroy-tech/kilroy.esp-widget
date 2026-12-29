@@ -22,7 +22,9 @@ from the bottom as RSSI rises from -90 to -50 dBm. It is black when disconnected
 and is refreshed every three seconds while connected. The adjacent circle is
 green when Wi-Fi is connected and at least one swarm peer stream is open; it is
 black otherwise. A black circle can simply mean no other peer is online,
-not that the device failed to join. Discovery is retried every 10 seconds without
+not that the device failed to join. Before incoming content arrives, the status
+shows `Connected to <swarm name> as <id>` when Wi-Fi is connected and a swarm
+peer stream is open. Discovery is retried every 10 seconds without
 peers (30 seconds with peers), and DHT bootstrap is refreshed every 30 seconds
 while no peer is open. After
 Wi-Fi reconnects or its IP address changes, the app refreshes its local address,

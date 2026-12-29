@@ -304,6 +304,12 @@ void show(const char *heading, const char *text) {
     drawControls();
 }
 
+void showConnectedStatus() {
+    char text[sizeof(settings.swarm) + sizeof(settings.node) + sizeof("Connected to  as ")];
+    snprintf(text, sizeof(text), "Connected to %s as %s", settings.swarm, settings.node);
+    show("esp-widget", text);
+}
+
 void report(void *, const char *line) {
     Serial.printf("Swarm: %s\n", line);
 }
@@ -745,9 +751,10 @@ void loop() {
             esp_err_t error = esp_wifi_set_ps(WIFI_PS_NONE);
             if (error != ESP_OK) Serial.printf("Could not disable Wi-Fi sleep: %d\n", error);
             configTime(0, 0, "pool.ntp.org", "time.nist.gov");
-            if (!hasMessage)
-                show("esp-widget", peerConnected ? "Connected. Waiting for messages..."
-                                                   : "Joining swarm...");
+            if (!hasMessage) {
+                if (peerConnected) showConnectedStatus();
+                else show("esp-widget", "Joining swarm...");
+            }
         } else {
             if (!hasMessage) show("esp-widget", "Waiting for Wi-Fi...");
         }
@@ -773,9 +780,9 @@ void loop() {
     if (xQueueReceive(peerStates, &connected, 0) == pdTRUE) {
         peerConnected = connected;
         if (!hasMessage) {
-            const char *statusText = previousWifi != WL_CONNECTED ? "Waiting for Wi-Fi..."
-                : connected ? "Connected. Waiting for messages..." : "Waiting for swarm peers...";
-            show("esp-widget", statusText);
+            if (previousWifi != WL_CONNECTED) show("esp-widget", "Waiting for Wi-Fi...");
+            else if (connected) showConnectedStatus();
+            else show("esp-widget", "Waiting for swarm peers...");
         }
         else
             drawControls();
